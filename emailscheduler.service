@@ -1,0 +1,30 @@
+[Unit]
+Description=Email-to-Calendar daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=emailscheduler
+Group=emailscheduler
+
+# Single install root — change all four paths below if you install elsewhere.
+WorkingDirectory=/opt/emailscheduler
+EnvironmentFile=/opt/emailscheduler/.env
+ExecStart=/opt/emailscheduler/.venv/bin/emailscheduler
+ReadWritePaths=/opt/emailscheduler/data
+
+Restart=on-failure
+RestartSec=30
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+# ProtectHome relaxed: the Claude Agent SDK reads/writes subscription auth
+# tokens under ~/.claude for the service user. Set it back to `yes` only if
+# you switch to ANTHROPIC_API_KEY billing.
+ProtectHome=no
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
