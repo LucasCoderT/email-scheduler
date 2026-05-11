@@ -12,6 +12,7 @@ dependencies = [
     "google-auth>=2.30.0",
     "google-auth-oauthlib>=1.2.0",
     "google-api-python-client>=2.150.0",
+    "opentelemetry-instrumentation-openai>=0.60.0",
 ]
 
 [project.scripts]
