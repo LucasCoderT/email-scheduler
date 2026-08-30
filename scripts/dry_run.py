@@ -25,7 +25,7 @@ try:
 except ImportError:
     pass
 
-# Stub the env vars that aren't actually used by this script — extract_event
+# Stub the env vars that aren't actually used by this script — extract_events
 # only needs the Claude side, but config.py validates Zoho/Google up front.
 for k, v in {
     "ZOHO_EMAIL": "dryrun@local",
@@ -39,7 +39,7 @@ for k, v in {
 }.items():
     os.environ.setdefault(k, v)
 
-from emailscheduler.claude import extract_event  # noqa: E402
+from emailscheduler.claude import extract_events  # noqa: E402
 from emailscheduler.gcal import build_event_body  # noqa: E402
 
 
@@ -70,7 +70,7 @@ def run_one(n: int) -> bool:
 
     print("\n  Calling Claude…")
     try:
-        event = extract_event(
+        events = extract_events(
             email_subject="",
             email_date="",
             email_body=body,
@@ -79,11 +79,15 @@ def run_one(n: int) -> bool:
         print(f"  ERROR: {e}")
         return True
 
-    print("\n  === Extracted event (Claude tool input) ===")
-    print(_indent(json.dumps(event, indent=2), 2))
+    print(f"\n  Claude extracted {len(events)} event(s).")
+    for i, event in enumerate(events, 1):
+        print(f"\n  === Event {i}/{len(events)}: extracted (Claude tool input) ===")
+        print(_indent(json.dumps(event, indent=2), 2))
 
-    print("\n  === Google Calendar API body (would be POSTed) ===")
-    print(_indent(json.dumps(build_event_body(event), indent=2), 2))
+        print(
+            f"\n  === Event {i}/{len(events)}: Google Calendar API body (would be POSTed) ==="
+        )
+        print(_indent(json.dumps(build_event_body(event), indent=2), 2))
 
     return True
 

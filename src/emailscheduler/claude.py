@@ -4,6 +4,7 @@ Routes through the local `claude` CLI.
 The CLI must be installed and logged in (`claude login`)
 as the same user that runs the daemon.
 """
+
 import asyncio
 import logging
 from datetime import datetime
@@ -28,6 +29,8 @@ _TOOL_NAME = "create_calendar_event"
 _MCP_SERVER_NAME = "calendar"
 # The Agent SDK exposes MCP tools to the model under this prefixed name.
 _FULL_TOOL_NAME = f"mcp__{_MCP_SERVER_NAME}__{_TOOL_NAME}"
+# Upper bound on agentic turns per email. See the comment at the call site.
+_MAX_TURNS = 40
 
 _TOOL_INPUT_SCHEMA: dict[str, Any] = {
     "summary": str,
@@ -42,7 +45,9 @@ _TOOL_INPUT_SCHEMA: dict[str, Any] = {
 }
 
 _TOOL_DESCRIPTION = (
-    "Create a Google Calendar event extracted from the user's email. "
+    "Create ONE Google Calendar event extracted from the user's email. Call "
+    "this tool once per distinct event — an email listing several sessions on "
+    "different dates needs one call per session. "
     "Pick a sensible duration when one isn't stated (15-30 min for a "
     "coffee/call, 60 min for a meeting, 90-120 min for a meal). "
     "Use 'YYYY-MM-DDTHH:MM:SS' (no offset) for timed events and "
@@ -60,8 +65,22 @@ _BASE_SYSTEM_PROMPT = f"""You convert short email instructions into Google Calen
 
 Default timezone: {DEFAULT_TIMEZONE} (use this unless the email explicitly names another).
 
-For every request you MUST call the `{_TOOL_NAME}` tool exactly once.
-Do not respond with prose.
+You MUST call the `{_TOOL_NAME}` tool once for EVERY distinct event in the
+email — never fewer. An email may contain one event or many. Do not respond
+with prose.
+
+Multiple events in one email:
+- If the email lists several separate sessions/dates (e.g. a series of
+  single-day camps on scattered dates, a list of "Upcoming" entries, a
+  schedule table), create a SEPARATE event for each one — one tool call each.
+  Work through the whole email from top to bottom; do not stop after the
+  first entry.
+- Do NOT collapse a list of unrelated dates into one event or into an RRULE.
+  Recurrence is only for a genuinely regular repeating pattern ("every
+  Monday for 4 weeks"). Scattered one-off dates are separate events even if
+  they share a title and location.
+- Each event's title may carry its own qualifier if the email gives one
+  (e.g. "Skateboarding Day Camp (PD Day)").
 
 Guidelines:
 - Resolve relative dates ("tomorrow", "next Friday", "in two weeks") against the
@@ -104,13 +123,26 @@ def system_prompt() -> str:
     return _BASE_SYSTEM_PROMPT + render_locations_block(load_locations())
 
 
-async def _extract_async(user_content: str) -> dict[str, Any]:
-    captured: dict[str, Any] = {}
+async def _extract_async(user_content: str) -> list[dict[str, Any]]:
+    # One entry per tool call. Claude calls the tool once per event, so an
+    # email listing N sessions yields N dicts. Must NOT be merged into a single
+    # dict — that was the original bug (every call overwrote the last).
+    captured: list[dict[str, Any]] = []
 
     @tool(_TOOL_NAME, _TOOL_DESCRIPTION, _TOOL_INPUT_SCHEMA)
     async def _create_calendar_event(args: dict[str, Any]) -> dict[str, Any]:
-        captured.update(args)
-        return {"content": [{"type": "text", "text": "Event captured."}]}
+        captured.append(dict(args))
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        f"Event {len(captured)} captured. If the email contains "
+                        "more events, keep going; otherwise you're done."
+                    ),
+                }
+            ]
+        }
 
     server = create_sdk_mcp_server(
         name=_MCP_SERVER_NAME,
@@ -123,11 +155,13 @@ async def _extract_async(user_content: str) -> dict[str, Any]:
         mcp_servers={_MCP_SERVER_NAME: server},
         allowed_tools=[_FULL_TOOL_NAME],
         system_prompt=system_prompt(),
-        # Safety cap. The natural flow is 1) tool call, 2) assistant
-        # acknowledgment — the assistant should finish well before this. The
-        # SDK raises if the cap is reached mid-flight; we tolerate that as
-        # long as the tool already fired.
-        max_turns=5,
+        # Safety cap against runaway loops. Claude may issue one tool call per
+        # turn, so an email with N events can legitimately take N+1 turns
+        # (N calls + a closing acknowledgment). Keep this well above any
+        # realistic event count — a 5-turn cap silently truncated multi-event
+        # emails. The SDK raises if the cap is hit mid-flight; we tolerate
+        # that as long as at least one event was captured.
+        max_turns=_MAX_TURNS,
     )
 
     try:
@@ -136,7 +170,12 @@ async def _extract_async(user_content: str) -> dict[str, Any]:
     except Exception as e:
         if not captured:
             raise
-        log.debug("Stream ended with %s after tool fired — proceeding", e)
+        log.warning(
+            "Stream ended with %s after %d event(s) captured — proceeding with "
+            "what we have; the email may contain more",
+            e,
+            len(captured),
+        )
 
     if not captured:
         raise RuntimeError(f"Claude did not call the {_TOOL_NAME} tool")
@@ -144,12 +183,13 @@ async def _extract_async(user_content: str) -> dict[str, Any]:
     return captured
 
 
-def extract_event(
+def extract_events(
     *,
     email_subject: str,
     email_date: str,
     email_body: str,
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
+    """Return one event dict per distinct event found in the email (>= 1)."""
     now = datetime.now(ZoneInfo(DEFAULT_TIMEZONE))
     user_content = (
         f"Current date/time: {now.isoformat()} ({DEFAULT_TIMEZONE})\n\n"
